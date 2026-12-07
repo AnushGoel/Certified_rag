@@ -2090,10 +2090,47 @@ def step_analyse(r: Run) -> dict:
         nmod = AutoModelForSequenceClassification.from_pretrained(
             nc["model"]).to(r.device).eval()
         labels = [l.lower() for l in nmod.config.id2label.values()]
-        ent_i = next((i for i, l in enumerate(labels) if "entail" in l), 0)
-        prem = [" ".join(text_of.get(c, "") for c in row.chunk_ids[:2])[:1500]
-                for row in gens.itertuples()]
-        hyp = [str(a)[:400] for a in gens.answer]
+        ent_i = next((i for i, l in enumerate(labels) if "entail" in l), None)
+        if ent_i is None:
+            # An unnamed head (LABEL_0/1/2) would silently make us read the
+            # contradiction logit and call it entailment. Refuse rather than
+            # report a number that means the opposite of its name.
+            raise RuntimeError(
+                f"no entailment label in {nmod.config.id2label}; "
+                "cannot score groundedness")
+        log("  NLI labels %s -> entailment at index %d",
+            list(nmod.config.id2label.values()), ent_i)
+
+        # Premise: the passage the answer actually CITED, not an arbitrary
+        # concatenation of the first two.
+        #
+        # The previous version joined two chunks and truncated to 1500
+        # characters. An NLI model trained on single-sentence pairs returns
+        # "neutral" to a premise that long, which is exactly what was
+        # observed: groundedness 0.067 with a 95% interval of [0.058, 0.077]
+        # - a judge that has stopped discriminating, not a system producing
+        # ungrounded answers.
+        cite = re.compile(r"\[(\d+)\]")
+
+        def premise_for(row) -> str:
+            ids = list(row.chunk_ids) if row.chunk_ids is not None else []
+            m = cite.findall(str(row.answer))
+            if m:
+                k = int(m[-1]) - 1          # citations are 1-indexed
+                if 0 <= k < len(ids):
+                    return str(text_of.get(ids[k], ""))[:900]
+            return " ".join(str(text_of.get(c, "")) for c in ids[:2])[:900]
+
+        def hypothesis_for(row) -> str:
+            # Strip the scaffolding. "Answer: " and the trailing "[k]" are
+            # formatting, and an NLI model has no idea what to do with them.
+            a = str(row.answer)
+            a = re.sub(r"^\s*Answer\s*:\s*", "", a, flags=re.I)
+            a = cite.sub("", a).strip()
+            return a[:400]
+
+        prem = [premise_for(row) for row in gens.itertuples()]
+        hyp = [hypothesis_for(row) for row in gens.itertuples()]
         with torch.no_grad():
             for lo in range(0, len(prem), nc["batch_size"]):
                 enc = ntok(prem[lo:lo + nc["batch_size"]], hyp[lo:lo + nc["batch_size"]],
@@ -2111,6 +2148,17 @@ def step_analyse(r: Run) -> dict:
             ans = set(re.findall(r"\w\w+", str(row.answer).lower()))
             ground.append(len(ans & src) / max(len(ans), 1))
     gens["groundedness"] = ground
+    gens["groundedness_method"] = method
+    # Write it BACK into the generations file. Step 12 builds its outcome
+    # table from generations.jsonl.gz, and without this column every answer
+    # scores ungrounded, `correct` is uniformly false, and no threshold can
+    # be certified - which is precisely what happened.
+    write_jsonl(r.path("generation", "generations.jsonl.gz"),
+                gens.to_dict("records"))
+    log("  groundedness (%s): mean %.4f, %.1f%% at or above 0.5",
+        method, float(gens.groundedness.mean()),
+        100 * float((gens.groundedness >= 0.5).mean()))
+
     real, null = gens[~is_null].copy(), gens[is_null].copy()
 
     # An answer counts as correct when a relevant passage was retrieved and
